@@ -21,9 +21,14 @@ def createGrillObject(ipAddress, grillName):
 def autoDiscoverGrills(timeout, ip_bind_address):
     _LOGGER.debug("Opening up udp sockets and broadcasting for grills.")
    
-    interfaces = socket.getaddrinfo(host=socket.gethostname(), port=None, family=socket.AF_INET)
-    allips = [ip[-1][0] for ip in interfaces]
-    allips.append(ip_bind_address)
+    try:
+        interfaces = socket.getaddrinfo(host=socket.gethostname(), port=None, family=socket.AF_INET)
+        allips = [ip[-1][0] for ip in interfaces]
+    except OSError:
+        _LOGGER.debug("Could not resolve local interfaces; using bind address only.", exc_info=True)
+        allips = []
+    if ip_bind_address not in allips:
+        allips.append(ip_bind_address)
 
     grills = [] 
     message = grill.CODE_SERIAL
@@ -31,6 +36,7 @@ def autoDiscoverGrills(timeout, ip_bind_address):
     
     for ip in allips:
         _LOGGER.debug(f"Creating socket for IP: {ip}")
+        sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -69,9 +75,12 @@ def autoDiscoverGrills(timeout, ip_bind_address):
             # This will always happen, a timeout occurs when we no longer hear from any grills
             # This is the required flow to break out of the `while True:` statement above.
             _LOGGER.debug("Socket timed out.")
+        except (OSError, UnicodeDecodeError):
+            _LOGGER.debug(f"Discovery failed on {ip}", exc_info=True)
         finally:
             # Always close the socket
-            sock.close()
+            if sock is not None:
+                sock.close()
     
     return grills
 
@@ -92,6 +101,31 @@ class grill(object):
     
     CODE_SERIAL = b'UL!'
     CODE_STATUS = b'UR001!'
+
+    # Power states reported in byte 30 of the status packet
+    POWER_OFF = 0
+    POWER_ON = 1
+    POWER_FAN = 2        # fan-only cooldown after power off
+    POWER_COLD_SMOKE = 3
+
+    @staticmethod
+    def decode_temp(low, high):
+        """Combine the low and high bytes of a temperature (degrees F)."""
+        if low is None:
+            return None
+        return low + 256 * (high or 0)
+
+    @staticmethod
+    def decode_probe_temp(low, high):
+        """Probe temperature in degrees F, or None when no probe is plugged in.
+
+        An unplugged probe reports low byte 89 and high byte 2 (601 F). Real probe
+        readings never exceed the probe maximum of 257 F, so any high byte of 2 or
+        more means there is no probe.
+        """
+        if low is None or (high or 0) >= 2:
+            return None
+        return low + 256 * (high or 0)
     
 
 
@@ -200,7 +234,9 @@ class grill(object):
         if probe_number == 1:
             message = b'UF' + str(target_temp).encode() + b'!'
         elif probe_number == 2:
-            message = b'Uf' + str(target_temp).encode() + b'!'        
+            message = b'Uf' + str(target_temp).encode() + b'!'
+        else:
+            raise ValueError(f"Unknown probe number {probe_number}")
 
         return self.send(message)
 
@@ -247,8 +283,10 @@ class grill(object):
 
     def serial(self):
         """Get serial number of grill"""
-        if self._serial_number is None:
-            self._serial_number = self.send(grill.CODE_SERIAL).decode('utf-8')
+        if not self._serial_number:
+            data = self.send(grill.CODE_SERIAL)
+            if data:
+                self._serial_number = data.decode('utf-8', errors='replace')
 
         return self._serial_number
 

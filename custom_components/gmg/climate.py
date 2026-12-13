@@ -1,339 +1,269 @@
-"""Green Mountain Grill"""
+"""Green Mountain Grill climate platform.
 
+One DataUpdateCoordinator per grill polls the status packet once per interval;
+the grill entity and both probe entities read from that shared result. All
+network I/O runs in the executor so Home Assistant's event loop never blocks.
+"""
 
-from ast import Not
-from html import entities
-from importlib.metadata import entry_points
-from .gmg import grills, grill, createGrillObject
+from __future__ import annotations
+
+from datetime import timedelta
 import logging
-import homeassistant.helpers.config_validation as cv
-import voluptuous as vol
-from typing import List, Optional
-from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature
-from homeassistant.components.climate import PLATFORM_SCHEMA
-from homeassistant.components.climate.const import HVACMode
+from typing import Any
 
+import voluptuous as vol
+
+from homeassistant.components.climate import (
+    PLATFORM_SCHEMA as CLIMATE_PLATFORM_SCHEMA,
+    ClimateEntity,
+    ClimateEntityFeature,
+    HVACMode,
+)
 from homeassistant.const import ATTR_TEMPERATURE, CONF_HOST, UnitOfTemperature
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+import homeassistant.helpers.config_validation as cv
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+    UpdateFailed,
+)
+
+from .gmg import createGrillObject, grill as Grill, grills
 
 _LOGGER = logging.getLogger(__name__)
 
 CONF_GRILL_NAME = "grill_name"
 DEFAULT_NAME = "GMGGrill"
+PROBE_COUNT = 2
 
-# Validation of the user's configuration
-PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
-    vol.Optional(CONF_HOST): cv.string,
-    vol.Optional(CONF_GRILL_NAME, default=DEFAULT_NAME): cv.string
-})
+SCAN_INTERVAL = timedelta(seconds=30)
 
-async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
-    entities = []
+# The GMG manual says to wait until the grill reaches 150 F before changing the
+# set temperature. A little slack keeps a grill hovering near 150 usable.
+MIN_TEMP_TO_CHANGE_SETPOINT = 140
+
+PLATFORM_SCHEMA = CLIMATE_PLATFORM_SCHEMA.extend(
+    {
+        vol.Optional(CONF_HOST): cv.string,
+        vol.Optional(CONF_GRILL_NAME, default=DEFAULT_NAME): cv.string,
+    }
+)
+
+
+async def async_setup_platform(hass: HomeAssistant, config, async_add_entities, discovery_info=None):
+    """Set up GMG grills from YAML."""
     _LOGGER.debug("Looking for grills")
 
-    hostIP = config.get(CONF_HOST)
-    hostName = config.get(CONF_GRILL_NAME)
+    host_ip = config.get(CONF_HOST)
+    host_name = config.get(CONF_GRILL_NAME)
+    _LOGGER.debug(f"hostIP from config file: {host_ip}")
 
-    _LOGGER.debug(f"hostIP from config file: {hostIP}")
-
-    if hostIP is None:
-        # look for grills.. timeout = 2
+    if host_ip is None:
         _LOGGER.debug("No grills configured in yml, autodiscovering grills.")
-        all_grills = grills(2)
+        all_grills = await hass.async_add_executor_job(grills, 2)
+        if not all_grills:
+            _LOGGER.warning(
+                "No Green Mountain Grill found by autodiscovery. Make sure the grill is on "
+                "and on the same network, or set 'host' in configuration.yaml."
+            )
     else:
-        _LOGGER.debug(f"Grill found in configuration file. {hostIP},{hostName}")
-        all_grills = createGrillObject(hostIP, hostName)
+        _LOGGER.debug(f"Grill found in configuration file. {host_ip},{host_name}")
+        all_grills = createGrillObject(host_ip, host_name)
 
-    for my_grill in all_grills: 
+    entities: list[ClimateEntity] = []
+    for my_grill in all_grills:
         _LOGGER.debug(f"Found grill IP: {my_grill._ip} Serial: {my_grill._serial_number}")
+        coordinator = GmgCoordinator(hass, my_grill)
+        # Don't fail setup if the grill is off; entities show unavailable until it answers.
+        await coordinator.async_refresh()
 
-        entities.append(GmgGrill(my_grill))
-
-        count = 1
-        probe_count = 2
-
-        while count <= probe_count:
-            entities.append(GmgGrillProbe(my_grill, count))
-            count += 1
+        entities.append(GmgGrill(coordinator))
+        for probe in range(1, PROBE_COUNT + 1):
+            entities.append(GmgGrillProbe(coordinator, probe))
 
     async_add_entities(entities)
 
-    return
 
-class GmgClimateEntity(ClimateEntity):
-    """Report grill temperatures in Fahrenheit; Home Assistant converts them."""
+class GmgCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Polls one grill's status packet for all of its entities."""
 
-    if hasattr(ClimateEntity, "native_temperature_unit"):
-        _attr_native_temperature_unit = UnitOfTemperature.FAHRENHEIT
-    else:
-        _attr_temperature_unit = UnitOfTemperature.FAHRENHEIT
+    def __init__(self, hass: HomeAssistant, grill: Grill) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            config_entry=None,
+            name=f"GMG {grill._serial_number}",
+            update_interval=SCAN_INTERVAL,
+        )
+        self.grill = grill
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        state = await self.hass.async_add_executor_job(self.grill.status)
+        if not state:
+            raise UpdateFailed(f"No response from grill {self.grill._serial_number} at {self.grill._ip}")
+        return state
+
+    async def async_command(self, func, *args) -> None:
+        """Send a command to the grill, then refresh state."""
+        try:
+            await self.hass.async_add_executor_job(func, *args)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+        await self.async_request_refresh()
+
+
+class GmgClimateEntity(CoordinatorEntity[GmgCoordinator], ClimateEntity):
+    """Common base: temperatures are reported in Fahrenheit; HA converts them."""
+
+    _attr_native_temperature_unit = UnitOfTemperature.FAHRENHEIT
+    _attr_target_temperature_step = 1
+    _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
+
+    def __init__(self, coordinator: GmgCoordinator) -> None:
+        super().__init__(coordinator)
+        self._grill = coordinator.grill
+
+    @property
+    def _state(self) -> dict[str, Any] | None:
+        return self.coordinator.data
+
+    @property
+    def _power(self) -> int | None:
+        return self._state.get("on") if self._state else None
 
 
 class GmgGrill(GmgClimateEntity):
-    """Representation of a Green Mountain Grill smoker"""
+    """The grill itself."""
 
-    def __init__(self, grill) -> None:
-        """Initialize the Grill."""
-        self._grill = grill
-        self._unique_id = "{}".format(self._grill._serial_number)
+    _attr_icon = "mdi:grill"
+    _attr_hvac_modes = [HVACMode.HEAT, HVACMode.FAN_ONLY, HVACMode.OFF]
+    _attr_min_temp = Grill.MIN_TEMP_F
+    _attr_max_temp = Grill.MAX_TEMP_F
 
-        _LOGGER.debug(f"Found grill IP: {self._grill._ip} Serial: {self._grill._serial_number}")
-        self.update()
-
-
-    def set_temperature(self, **kwargs):
-        """Set new target temperature."""
-        temperature = kwargs.get(ATTR_TEMPERATURE)
-        _currentTargetTemp = self.target_temperature
-
-        if temperature is None:
-            return
-        if temperature == _currentTargetTemp:
-            return
-        
-        # Add in section if grill is not on to error... 
-        if self.hvac_mode == HVACMode.OFF:
-            _LOGGER.warning("Grill is not on, cannot set temperature")
-            # TODO: Add in section to turn on grill.. May not do this to prevent accidential turning on of grill. 
-            return
-
-        grillTemp = self.current_temperature
-
-        if grillTemp < 140:
-            # GMG manual says need to wait until 150 F at least before changing temp 
-            _LOGGER.warning(f"Grill is not 150 F, cannot set temperature. Temp is {grillTemp}")
-            return
-
-        try:
-            _LOGGER.debug(f"Setting temperature to {temperature}")
-            self._grill.set_temp(int(temperature))
-        except Exception as ex:
-            _LOGGER.error(f"Error setting temperature: {temperature}")
-
-    def set_hvac_mode(self, hvac_mode: str) -> None:
-        """Set the operation mode"""
-        if hvac_mode == HVACMode.HEAT:
-            self._grill.power_on()
-        elif hvac_mode == HVACMode.OFF:
-            self._grill.power_off()
-        elif hvac_mode == HVACMode.FAN_ONLY:
-            self._grill.power_on_cool()
-        else:
-            _LOGGER.error(f"Unsupported hvac mode: {hvac_mode}")
-
-        self.update()
-
-    def turn_off(self):
-        """Turn device off."""
-        return self._grill.power_off()
-    
-    @property
-    def supported_features(self):
-        """Return the list of supported features."""
-        return (ClimateEntityFeature.TARGET_TEMPERATURE)
-    
-    @property
-    def icon(self):
-        return "mdi:grill"
+    def __init__(self, coordinator: GmgCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{self._grill._serial_number}"
+        self._attr_name = self._attr_unique_id
 
     @property
-    def available(self) -> bool:
-        """Return True if entity is available."""
-        if not self._state or 'on' not in self._state:
-            return False
-        return True
-
-    @property
-    def hvac_mode(self):
-        """Return current HVAC operation."""
-        if not self.available or self._state is None:
-            return HVACMode.OFF
-        if self._state['on'] == 1:
+    def hvac_mode(self) -> HVACMode:
+        power = self._power
+        if power == Grill.POWER_ON:
             return HVACMode.HEAT
-        #It appear that a reported fan only mode when the grill is in cold smoke mode is a 3, whereas 2 is the fan only cooldown
-        elif self._state['on'] in (2, 3): # Fix: Handle both automatic cooldown (2) and cold smoke (3)
+        if power in (Grill.POWER_FAN, Grill.POWER_COLD_SMOKE):
             return HVACMode.FAN_ONLY
-
         return HVACMode.OFF
 
     @property
-    def hvac_modes(self) -> List[str]:
-        """Return the supported operations."""
-        return [HVACMode.HEAT, HVACMode.FAN_ONLY, HVACMode.OFF]
-
-    @property
-    def name(self)  -> None:
-        """Return unique ID of grill which is GMGSERIAL_NUMBER"""
-        return self._unique_id
-
-    # Climate Properties
-    @property
-    def current_temperature(self) -> None:
-        """Return current temp of the grill"""
-        if not self.available:
+    def native_current_temperature(self) -> float | None:
+        if not self._state:
             return None
-        grillTemp = self._state.get('temp')
-        tempMultiplier = self._state.get('temp_high')
-
-        if tempMultiplier == 1:
-            grillTemp = 256 + grillTemp
-
-        return grillTemp
+        return Grill.decode_temp(self._state.get("temp"), self._state.get("temp_high"))
 
     @property
-    def target_temperature_step(self) -> None:
-        """Return the supported step of target temp"""
-        return 1
-        
-    @property
-    def target_temperature(self) -> None:
-        """Return what the temp is set to go to"""
-        # Fix: Safely verify the state payload exists instead of using dynamic available checks
-        if self._state is None:
+    def native_target_temperature(self) -> float | None:
+        if not self._state:
             return None
-            
-        grillSetTemp = self._state.get('grill_set_temp')
-        tempMultiplier = self._state.get('grill_set_temp_high')
-        if tempMultiplier == 1:
-            grillSetTemp = 256 + grillSetTemp
-        return grillSetTemp
+        return Grill.decode_temp(self._state.get("grill_set_temp"), self._state.get("grill_set_temp_high"))
 
     @property
-    def max_temp(self) -> None:
-        """Return the maximum temperature."""
-        return self._grill.MAX_TEMP_F
+    def extra_state_attributes(self) -> dict[str, Any]:
+        if not self._state:
+            return {}
+        return {
+            "power_state": self._state.get("on"),
+            "fire_state": self._state.get("fireState"),
+            "fire_state_percentage": self._state.get("fireStatePercentage"),
+            "warn_state": self._state.get("warnState"),
+            "ip_address": self._grill._ip,
+        }
 
-    @property
-    def min_temp(self) -> None:
-        """Return the minimum temperature."""
-        return self._grill.MIN_TEMP_F
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        temperature = kwargs.get(ATTR_TEMPERATURE)
+        if temperature is None:
+            return
+        temperature = int(round(temperature))
+        if temperature == self.native_target_temperature:
+            return
+        if self.hvac_mode == HVACMode.OFF:
+            raise HomeAssistantError("Grill is off; turn it on before setting a temperature")
+        current = self.native_current_temperature
+        if current is None or current < MIN_TEMP_TO_CHANGE_SETPOINT:
+            raise HomeAssistantError(
+                f"Grill is at {current}°F; wait until it reaches 150°F before changing the temperature"
+            )
+        _LOGGER.debug(f"Setting temperature to {temperature}")
+        await self.coordinator.async_command(self._grill.set_temp, temperature)
 
-    @property
-    def unique_id(self) -> None:
-        """Return a unique ID."""
-        return self._unique_id
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        if hvac_mode == HVACMode.HEAT:
+            func = self._grill.power_on
+        elif hvac_mode == HVACMode.OFF:
+            func = self._grill.power_off
+        elif hvac_mode == HVACMode.FAN_ONLY:
+            func = self._grill.power_on_cool
+        else:
+            raise HomeAssistantError(f"Unsupported hvac mode: {hvac_mode}")
+        await self.coordinator.async_command(func)
 
-    def update(self) -> None:
-        """Get latest data."""
-        try:
-            self._state = self._grill.status()
-            if self._state is not None:
-                _LOGGER.debug(f"State: {self._state}")
-            else:
-                _LOGGER.debug("Grill state empty.")
-        except Exception as ex:
-            _LOGGER.debug(f"Failed to fetch grill status: {ex}")
-            self._state = None
 
 class GmgGrillProbe(GmgClimateEntity):
-    """Representation of a Green Mountain Grill smoker food probes"""
+    """One of the grill's food probes."""
 
-    def __init__(self, grill, probe_count) -> None:
-        """Initialize the Grill."""
-        self._grill = grill
-        self._unique_id = f"{self._grill._serial_number}_probe_{probe_count}"
-        self._probe_count = probe_count
+    _attr_icon = "mdi:thermometer-lines"
+    # HEAT is listed so the reported mode is valid; the probe's mode follows the grill.
+    _attr_hvac_modes = [HVACMode.HEAT, HVACMode.OFF]
+    _attr_min_temp = Grill.MIN_TEMP_F_PROBE
+    _attr_max_temp = Grill.MAX_TEMP_F_PROBE
 
-        _LOGGER.debug(f"From grill: {self._grill._serial_number} init probe: {probe_count}")
-
-        self.update()
-
-
-    def set_temperature(self, **kwargs):
-        """Set new target temperature."""
-        temperature = kwargs.get(ATTR_TEMPERATURE)
-
-        if temperature is None:
-            return
-        if temperature == self._state['probe1_set_temp']:
-            return
-        
-        # Add in section if grill is not on to error... 
-        if self._state['on'] == 0:
-            _LOGGER.error("Grill is not on, cannot set temperature")
-            return
-
-        try:
-            _LOGGER.debug(f"Setting probe temperature to {temperature}")
-            self._grill.set_temp_probe(int(temperature), self._probe_count)
-        except Exception as ex:
-            _LOGGER.error(f"Error setting temperature: {temperature}")
-
+    def __init__(self, coordinator: GmgCoordinator, probe_number: int) -> None:
+        super().__init__(coordinator)
+        self._probe_number = probe_number
+        self._attr_unique_id = f"{self._grill._serial_number}_probe_{probe_number}"
+        self._attr_name = self._attr_unique_id
 
     @property
-    def hvac_modes(self) -> List[str]:
-        """Return the supported operations."""
-        return [HVACMode.OFF]
+    def plugged_in(self) -> bool:
+        return self.native_current_temperature is not None
 
     @property
-    def available(self) -> bool:
-        """Return True if entity is available."""
-        if not self._state or 'on' not in self._state:
-            return False
-        return True
-
-    @property
-    def hvac_mode(self):
-        """Return current HVAC operation."""
-        if not self.available or self._state is None:
-            return HVACMode.OFF
-        # Probe temp is 89 when it is not plugged in...
-        if self._state['on'] == 1 and self._state[f'probe{self._probe_count}_temp'] != 89:
+    def hvac_mode(self) -> HVACMode:
+        if self._power == Grill.POWER_ON and self.plugged_in:
             return HVACMode.HEAT
-
         return HVACMode.OFF
 
     @property
-    def supported_features(self):
-        """Return the list of supported features."""
-        return (ClimateEntityFeature.TARGET_TEMPERATURE)
-    
-    @property
-    def icon(self):
-        return "mdi:thermometer-lines"
-
-    @property
-    def name(self)  -> None:
-        """Return unique ID of grill which is GMGSERIAL_NUMBER_probe_count"""
-        return self._unique_id
-
-    @property
-    def current_temperature(self) -> None:
-        """Return current temp of the grill"""
-        if not self.available:
+    def native_current_temperature(self) -> float | None:
+        if not self._state:
             return None
-        return self._state.get(f'probe{self._probe_count}_temp')
+        n = self._probe_number
+        return Grill.decode_probe_temp(self._state.get(f"probe{n}_temp"), self._state.get(f"probe{n}_temp_high"))
 
     @property
-    def target_temperature_step(self) -> None:
-        """Return the supported step of target temp"""        
-        return 1
-        
-    @property
-    def target_temperature(self) -> None:
-        """Return what the temp is set to go to"""
-        # Fix: Protect against empty boot or disconnect states
-        if self._state is None:
+    def native_target_temperature(self) -> float | None:
+        if not self._state:
             return None
-        return self._state.get(f'probe{self._probe_count}_set_temp')
+        n = self._probe_number
+        target = Grill.decode_temp(self._state.get(f"probe{n}_set_temp"), self._state.get(f"probe{n}_set_temp_high"))
+        # 0 means no probe target is set (the lowest valid target is 32 F)
+        return target or None
 
     @property
-    def max_temp(self) -> None:
-        """Return the maximum temperature."""
-        return self._grill.MAX_TEMP_F_PROBE
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"plugged_in": self.plugged_in} if self._state else {}
 
-    @property
-    def min_temp(self) -> None:
-        """Return the minimum temperature."""
-        return self._grill.MIN_TEMP_F_PROBE
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        temperature = kwargs.get(ATTR_TEMPERATURE)
+        if temperature is None:
+            return
+        temperature = int(round(temperature))
+        if temperature == self.native_target_temperature:
+            return
+        if not self._power:
+            raise HomeAssistantError("Grill is off; turn it on before setting a probe temperature")
+        _LOGGER.debug(f"Setting probe {self._probe_number} temperature to {temperature}")
+        await self.coordinator.async_command(self._grill.set_temp_probe, temperature, self._probe_number)
 
-    @property
-    def unique_id(self) -> None:
-        """Return a unique ID."""
-        return self._unique_id
-
-    def update(self) -> None:
-        """Get latest data."""
-        self._state = self._grill.status()
-
-        _LOGGER.debug(f"State: {self._state}")
-
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        raise HomeAssistantError("A probe's mode follows the grill; change the grill's mode instead")
