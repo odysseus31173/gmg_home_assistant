@@ -108,6 +108,37 @@ class grill(object):
     POWER_FAN = 2        # fan-only cooldown after power off
     POWER_COLD_SMOKE = 3
 
+    # Byte 30: power state
+    POWER_STATES = {0: "off", 1: "on", 2: "fan_cooldown", 3: "cold_smoke"}
+
+    # Byte 32: fire state (from the GMG protocol as decoded by the brandenc40 Go client
+    # and the Aenima4six2 grill emulator)
+    FIRE_STATES = {
+        0: "default",
+        1: "off",
+        2: "startup",
+        3: "running",
+        4: "cool_down",
+        5: "fail",
+        198: "cold_smoke",
+    }
+
+    # Bytes 24-27: warning code (little-endian). Low pellets = 128 is used by both the
+    # Aenima4six2 Node app and its grill emulator; the other values come from the emulator
+    # and are less certain.
+    WARN_LOW_PELLETS = 128
+    WARN_CODES = {
+        0: "none",
+        16: "fan_overload",
+        32: "auger_overload",
+        48: "ignitor_overload",
+        64: "low_battery",
+        80: "fan_disconnected",
+        96: "auger_disconnected",
+        112: "ignitor_disconnected",
+        128: "low_pellets",
+    }
+
     @staticmethod
     def decode_temp(low, high):
         """Combine the low and high bytes of a temperature (degrees F)."""
@@ -206,6 +237,8 @@ class grill(object):
             temp_state['fireState'] = value_list[32]
             temp_state['fireStatePercentage'] = value_list[33]
             temp_state['warnState'] = value_list[24]
+            temp_state['warnCode'] = (value_list[24] | value_list[25] << 8
+                                      | value_list[26] << 16 | value_list[27] << 24)
             
             self.state = temp_state
             _LOGGER.debug(f"Status response parsed successfully: {self.state}")

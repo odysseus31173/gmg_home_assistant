@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.1.0
+
+### Added
+- **Low pellet alarm:** `binary_sensor.<serial>_low_pellets` turns on (device class *problem*)
+  when the grill reports its low-pellet warning (warning code 128).
+- **Fire state sensor:** `sensor.<serial>_fire_state` shows `off`, `startup`, `running`,
+  `cool_down`, `fail` or `cold_smoke` (byte 32), with the raw value as an attribute.
+- **Mode sensor:** `sensor.<serial>_mode` shows `off`, `on`, `fan_cooldown` or `cold_smoke`
+  (byte 30). Cold smoke and the post-cook fan cooldown no longer look the same.
+- **Warning sensor:** `sensor.<serial>_warning` shows `none`, `low_pellets`, `fan_overload`,
+  `auger_overload`, `ignitor_overload`, `low_battery`, `fan_disconnected`, `auger_disconnected`
+  or `ignitor_disconnected`. Unrecognized codes show as `other`, with the number in `raw_value`.
+- **Grill `hvac_action`:** `heating` when on, `fan` during cooldown or cold smoke, `off` otherwise.
+- **New grill attributes:** `mode` and `warn_code` (the full 4-byte warning code).
+- **Tests** (`tests/test_sensors.py`) for idle, low pellets, cold smoke, cooldown, unknown
+  warnings and the grill being offline.
+
+### Notes
+- The new entities reuse the existing status poll, so the grill still gets one request per
+  update. They're added automatically when Home Assistant finishes starting, with no YAML changes.
+- Cold smoke is still started from the grill entity by choosing the **Fan only** mode.
+- The fire-state and warning values come from community reverse-engineering of the GMG
+  protocol (the brandenc40 Go client, and the Aenima4six2 app and grill emulator). Low pellets
+  = 128 appears in two of those sources. The other warning names are less certain.
+- The shared polling code moved to `coordinator.py`.
+
 ## v1.0.9.1 (based on KyleLeMarbe v1.0.9-beta)
 
 ### Bug fixes

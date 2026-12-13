@@ -7,7 +7,6 @@ network I/O runs in the executor so Home Assistant's event loop never blocks.
 
 from __future__ import annotations
 
-from datetime import timedelta
 import logging
 from typing import Any
 
@@ -17,18 +16,19 @@ from homeassistant.components.climate import (
     PLATFORM_SCHEMA as CLIMATE_PLATFORM_SCHEMA,
     ClimateEntity,
     ClimateEntityFeature,
+    HVACAction,
     HVACMode,
 )
 from homeassistant.const import ATTR_TEMPERATURE, CONF_HOST, UnitOfTemperature
-from homeassistant.core import HomeAssistant
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 import homeassistant.helpers.config_validation as cv
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-    UpdateFailed,
-)
+from homeassistant.helpers.discovery import async_load_platform
+from homeassistant.helpers.start import async_at_started
 
+from .const import DOMAIN
+from .coordinator import GmgCoordinator, GmgEntity
 from .gmg import createGrillObject, grill as Grill, grills
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,8 +36,6 @@ _LOGGER = logging.getLogger(__name__)
 CONF_GRILL_NAME = "grill_name"
 DEFAULT_NAME = "GMGGrill"
 PROBE_COUNT = 2
-
-SCAN_INTERVAL = timedelta(seconds=30)
 
 # The GMG manual says to wait until the grill reaches 150 F before changing the
 # set temperature. A little slack keeps a grill hovering near 150 usable.
@@ -72,11 +70,15 @@ async def async_setup_platform(hass: HomeAssistant, config, async_add_entities, 
         all_grills = createGrillObject(host_ip, host_name)
 
     entities: list[ClimateEntity] = []
+    coordinators = hass.data.setdefault(DOMAIN, {})
+    serials: list[str] = []
     for my_grill in all_grills:
         _LOGGER.debug(f"Found grill IP: {my_grill._ip} Serial: {my_grill._serial_number}")
         coordinator = GmgCoordinator(hass, my_grill)
         # Don't fail setup if the grill is off; entities show unavailable until it answers.
         await coordinator.async_refresh()
+        coordinators[my_grill._serial_number] = coordinator
+        serials.append(my_grill._serial_number)
 
         entities.append(GmgGrill(coordinator))
         for probe in range(1, PROBE_COUNT + 1):
@@ -84,49 +86,25 @@ async def async_setup_platform(hass: HomeAssistant, config, async_add_entities, 
 
     async_add_entities(entities)
 
+    if serials:
+        # Fire state, mode, warning and low-pellet entities share the same coordinator.
+        # Load them once HA has started so the sensor components are set up from YAML first.
+        @callback
+        def _load_platforms(hass: HomeAssistant) -> None:
+            for platform in (Platform.SENSOR, Platform.BINARY_SENSOR):
+                hass.async_create_task(
+                    async_load_platform(hass, platform, DOMAIN, {"serials": serials}, {})
+                )
 
-class GmgCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Polls one grill's status packet for all of its entities."""
-
-    def __init__(self, hass: HomeAssistant, grill: Grill) -> None:
-        super().__init__(
-            hass,
-            _LOGGER,
-            config_entry=None,
-            name=f"GMG {grill._serial_number}",
-            update_interval=SCAN_INTERVAL,
-        )
-        self.grill = grill
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        state = await self.hass.async_add_executor_job(self.grill.status)
-        if not state:
-            raise UpdateFailed(f"No response from grill {self.grill._serial_number} at {self.grill._ip}")
-        return state
-
-    async def async_command(self, func, *args) -> None:
-        """Send a command to the grill, then refresh state."""
-        try:
-            await self.hass.async_add_executor_job(func, *args)
-        except ValueError as err:
-            raise HomeAssistantError(str(err)) from err
-        await self.async_request_refresh()
+        async_at_started(hass, _load_platforms)
 
 
-class GmgClimateEntity(CoordinatorEntity[GmgCoordinator], ClimateEntity):
+class GmgClimateEntity(GmgEntity, ClimateEntity):
     """Common base: temperatures are reported in Fahrenheit; HA converts them."""
 
     _attr_native_temperature_unit = UnitOfTemperature.FAHRENHEIT
     _attr_target_temperature_step = 1
     _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
-
-    def __init__(self, coordinator: GmgCoordinator) -> None:
-        super().__init__(coordinator)
-        self._grill = coordinator.grill
-
-    @property
-    def _state(self) -> dict[str, Any] | None:
-        return self.coordinator.data
 
     @property
     def _power(self) -> int | None:
@@ -156,6 +134,17 @@ class GmgGrill(GmgClimateEntity):
         return HVACMode.OFF
 
     @property
+    def hvac_action(self) -> HVACAction | None:
+        power = self._power
+        if power is None:
+            return None
+        if power == Grill.POWER_ON:
+            return HVACAction.HEATING
+        if power in (Grill.POWER_FAN, Grill.POWER_COLD_SMOKE):
+            return HVACAction.FAN
+        return HVACAction.OFF
+
+    @property
     def native_current_temperature(self) -> float | None:
         if not self._state:
             return None
@@ -173,9 +162,11 @@ class GmgGrill(GmgClimateEntity):
             return {}
         return {
             "power_state": self._state.get("on"),
+            "mode": Grill.POWER_STATES.get(self._state.get("on"), "other"),
             "fire_state": self._state.get("fireState"),
             "fire_state_percentage": self._state.get("fireStatePercentage"),
             "warn_state": self._state.get("warnState"),
+            "warn_code": self._state.get("warnCode"),
             "ip_address": self._grill._ip,
         }
 
